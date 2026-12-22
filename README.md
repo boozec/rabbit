@@ -46,6 +46,14 @@ others. `--max-jobs` is the number of commands that can run at once (default
 - Waiting calls are not ordered by anything but arrival, and they use no CPU.
   Running commands share the CPU as the operating system schedules them.
 - `--max-runtime` starts when a command gets its slot, not while it waits.
+- The worker log tells how long a command ran and, if it had to queue, how long
+  it waited for a slot:
+  ```
+  command ["sleep" "1"] is waiting for a free slot (1 running)
+  command ["sleep" "1"] got a slot after waiting 402ms
+  command ["sleep" "1"] exited with code 0 after 1.003s (waited 402ms for a slot)
+  ```
+  The "after" time is the execution only, without the wait.
 - A call that is cancelled while it waits (the runner disconnects or presses
   Ctrl-C) never runs.
 - While a call waits, the runner receives nothing. Its `--timeout` (the silence

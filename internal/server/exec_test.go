@@ -13,7 +13,9 @@ import (
 
 	"github.com/boozec/rabbit/pkg/client"
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -280,4 +282,61 @@ func TestExec_NoMaxJobs(t *testing.T) {
 	wg.Wait()
 
 	assert.Less(t, time.Since(start), 1500*time.Millisecond)
+}
+
+// TestExec_LogDuration tests if the log tells how long a command took.
+func TestExec_LogDuration(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	addr := startServer(t, func(s *Server) { s.Logger = zap.New(core) })
+
+	res := run(t, addr, "", "sh", "-c", "sleep 0.3; exit 2")
+	assert.NoError(t, res.err)
+
+	var found bool
+	for _, entry := range logs.All() {
+		if strings.Contains(entry.Message, "exited with code 2 after ") {
+			found = true
+			assert.Regexp(t, `after (3\d\d|4\d\d)ms`, entry.Message)
+		}
+	}
+	assert.True(t, found, "no log with the duration")
+}
+
+// TestExec_LogWait tests if the log tells how long a command waited for a
+// slot, and only for the commands that had to wait.
+func TestExec_LogWait(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	addr := startServer(t, func(s *Server) {
+		s.Logger = zap.New(core)
+		s.MaxJobs = 1
+	})
+
+	// The first one takes the slot for 0.6 seconds, the second waits for it
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		run(t, addr, "", "sh", "-c", "sleep 0.6; echo first")
+	}()
+	time.Sleep(200 * time.Millisecond)
+	run(t, addr, "", "echo", "second")
+	wg.Wait()
+
+	var gotSlot, secondExit, firstExit string
+	for _, entry := range logs.All() {
+		switch {
+		case strings.Contains(entry.Message, "got a slot after waiting"):
+			gotSlot = entry.Message
+		case strings.Contains(entry.Message, `"echo" "second"`) && strings.Contains(entry.Message, "exited"):
+			secondExit = entry.Message
+		case strings.Contains(entry.Message, "echo first") && strings.Contains(entry.Message, "exited"):
+			firstExit = entry.Message
+		}
+	}
+
+	assert.Contains(t, gotSlot, `"echo" "second"`)
+	assert.Regexp(t, `after waiting (3\d\d|4\d\d)ms`, gotSlot)
+	assert.Regexp(t, `\(waited (3\d\d|4\d\d)ms for a slot\)$`, secondExit)
+	assert.NotContains(t, firstExit, "waited")
+	assert.NotEmpty(t, firstExit)
 }
