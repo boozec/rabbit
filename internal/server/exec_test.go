@@ -112,6 +112,19 @@ func TestExec_Errors(t *testing.T) {
 	assert.Equal(t, codes.InvalidArgument, status.Code(res.err))
 }
 
+// TestExec_TokenOnWorkerWithoutToken tests if a call with a token is refused by
+// a worker that has none.
+func TestExec_TokenOnWorkerWithoutToken(t *testing.T) {
+	addr := startServer(t, nil)
+
+	res := run(t, addr, "secret", "true")
+	assert.Equal(t, codes.Unauthenticated, status.Code(res.err))
+	assert.Contains(t, status.Convert(res.err).Message(), "no token")
+
+	res = run(t, addr, "", "true")
+	assert.NoError(t, res.err)
+}
+
 // TestExec_Token tests if a call needs the worker token.
 func TestExec_Token(t *testing.T) {
 	addr := startServer(t, func(s *Server) { s.Token = "secret" })

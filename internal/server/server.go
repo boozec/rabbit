@@ -52,20 +52,24 @@ func NewServer(addr string) *Server {
 	return s
 }
 
-// Reject the calls that don't carry the worker token
+// Reject the calls whose token doesn't match the one of the worker. A call
+// with a token is also rejected by a worker without one, so a runner never
+// believes to be talking to a protected worker when it is not.
 func (s *Server) checkToken(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	if s.Token != "" {
-		var got string
-		if md, ok := metadata.FromIncomingContext(ss.Context()); ok {
-			if values := md.Get(client.TokenKey); len(values) > 0 {
-				got = values[0]
-			}
+	var got string
+	if md, ok := metadata.FromIncomingContext(ss.Context()); ok {
+		if values := md.Get(client.TokenKey); len(values) > 0 {
+			got = values[0]
 		}
+	}
 
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) != 1 {
-			s.Logger.Sugar().Warnf("unauthorized call to %s", info.FullMethod)
-			return status.Error(codes.Unauthenticated, "unauthorized")
-		}
+	switch {
+	case s.Token == "" && got != "":
+		s.Logger.Sugar().Warnf("call to %s with a token, but the worker has none", info.FullMethod)
+		return status.Error(codes.Unauthenticated, "unexpected token: the worker has no token")
+	case s.Token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) != 1:
+		s.Logger.Sugar().Warnf("unauthorized call to %s", info.FullMethod)
+		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
 
 	return handler(srv, ss)

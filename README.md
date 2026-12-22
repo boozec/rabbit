@@ -44,7 +44,7 @@ rabbit run -w 10.0.0.1:9001,10.0.0.2:9001 -c 'sh -c "echo hi; ls /tmp"'
 | `-w, --workers` |                 | Comma-separated worker addresses; one is picked at random, the others are used as fallback if it is down |
 | `-c, --command` |                 | Command line; single/double quotes and backslashes are supported (no shell expansion) |
 | `--timeout`     | `10`            | Seconds of *silence* from the worker before giving up (`0` = wait forever) |
-| `--token`       | `$RABBIT_TOKEN` | Shared secret expected by the workers                                |
+| `--token`       | `$RABBIT_TOKEN` | Shared secret expected by the workers; workers without one refuse it |
 | `-f, --file`    |                 | TOML job file (see below)                                            |
 | `--job`         |                 | With `--file`, run only the job with this name                       |
 
@@ -175,14 +175,17 @@ are produced, and ends the stream with a single `exit_code` message.
 
 | Code                  | Meaning                                              |
 |-----------------------|------------------------------------------------------|
-| `UNAUTHENTICATED`     | Wrong or missing token                               |
+| `UNAUTHENTICATED`     | Wrong or missing token, or a token sent to a worker that has none |
 | `INVALID_ARGUMENT`    | Empty command                                        |
 | `FAILED_PRECONDITION` | The program could not be started (e.g. not found)    |
 | `DEADLINE_EXCEEDED`   | The command ran longer than the worker `--max-runtime` |
 | `CANCELLED`           | The caller went away, or the worker is shutting down |
 
 - **Token:** if the worker has one, the call must carry it in the
-  `x-rabbit-token` metadata key. It is compared in constant time.
+  `x-rabbit-token` metadata key. It is compared in constant time. The opposite
+  is refused too: a call with a token is rejected by a worker that has none
+  (`UNAUTHENTICATED`), so you can't think you're talking to a protected worker
+  when you aren't.
 - **Cancellation:** when the caller cancels the call or disconnects, the worker
   kills the command and its child processes. The same happens when the worker
   stops. `--max-runtime` bounds the whole execution, so it also bounds a runner
