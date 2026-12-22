@@ -29,9 +29,15 @@ type Server struct {
 	Token string
 	// MaxRuntime bounds every command execution (0 means no limit)
 	MaxRuntime time.Duration
+	// MaxJobs is how many commands can run at the same time, the others wait
+	// for a free slot (0 means no limit)
+	MaxJobs int
 
 	listener net.Listener
 	grpc     *grpc.Server
+
+	// One token for every running command, nil if there is no limit
+	slots chan struct{}
 }
 
 // Initialize a new worker listening on `addr`
@@ -45,6 +51,7 @@ func NewServer(addr string) *Server {
 		ListenAddr: addr,
 		Logger:     logger,
 		MaxRuntime: 5 * time.Minute,
+		MaxJobs:    10,
 	}
 	s.grpc = grpc.NewServer(grpc.StreamInterceptor(s.checkToken))
 	rabbitpb.RegisterWorkerServer(s.grpc, s)
@@ -84,6 +91,9 @@ func (s *Server) Start() error {
 
 	s.Lock()
 	s.listener = ln
+	if s.MaxJobs > 0 {
+		s.slots = make(chan struct{}, s.MaxJobs)
+	}
 	s.Unlock()
 
 	s.Logger.Sugar().Infof("server started on %s", ln.Addr().String())

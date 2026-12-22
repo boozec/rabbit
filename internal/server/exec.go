@@ -62,6 +62,12 @@ func (s *Server) Exec(req *rabbitpb.ExecRequest, stream rabbitpb.Worker_ExecServ
 		return status.Error(codes.InvalidArgument, "empty command")
 	}
 
+	release, err := s.acquire(stream.Context(), args)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	remoteAddr := "unknown"
 	if p, ok := peer.FromContext(stream.Context()); ok {
 		remoteAddr = p.Addr.String()
@@ -83,7 +89,7 @@ func (s *Server) Exec(req *rabbitpb.ExecRequest, stream rabbitpb.Worker_ExecServ
 	setupProcess(cmd)
 
 	s.Logger.Sugar().Infof("executing %q for %s", args, remoteAddr)
-	err := cmd.Run()
+	err = cmd.Run()
 
 	var ee *exec.ExitError
 	switch {
@@ -96,6 +102,37 @@ func (s *Server) Exec(req *rabbitpb.ExecRequest, stream rabbitpb.Worker_ExecServ
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	return s.sendExit(stream, &mu, 0, args)
+}
+
+// Wait for a free slot, so no more than `MaxJobs` commands run at the same
+// time. Return the function that frees the slot. A call cancelled while it
+// waits never runs anything.
+func (s *Server) acquire(ctx context.Context, args []string) (func(), error) {
+	s.Lock()
+	slots := s.slots
+	s.Unlock()
+
+	if slots == nil {
+		return func() {}, nil
+	}
+
+	release := func() { <-slots }
+
+	select {
+	case slots <- struct{}{}:
+		return release, nil
+	default:
+	}
+
+	s.Logger.Sugar().Infof("command %q is waiting for a free slot (%d running)", args, cap(slots))
+
+	select {
+	case slots <- struct{}{}:
+		return release, nil
+	case <-ctx.Done():
+		s.Logger.Sugar().Infof("command %q cancelled while waiting: %v", args, ctx.Err())
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 }
 
 // Explain why a command was stopped before its end

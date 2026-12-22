@@ -20,12 +20,14 @@ func waitForServer(t *testing.T, s *Server) string {
 	return ""
 }
 
-// TestNewServer tests if a new server has a logger and a default max runtime.
+// TestNewServer tests if a new server has a logger, a default max runtime and
+// a default max jobs.
 func TestNewServer(t *testing.T) {
 	server := NewServer("127.0.0.1:0")
 
 	assert.NotNil(t, server.Logger)
 	assert.Equal(t, 5*time.Minute, server.MaxRuntime)
+	assert.Equal(t, 10, server.MaxJobs)
 	assert.Empty(t, server.Addr())
 }
 

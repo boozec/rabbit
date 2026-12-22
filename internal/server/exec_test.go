@@ -5,6 +5,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -191,4 +194,90 @@ func TestExec_Stop(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 	_, err := os.Stat(marker)
 	assert.Error(t, err, "process survived the server stop")
+}
+
+// TestExec_MaxJobs tests if no more than `MaxJobs` commands run at the same
+// time, and if the others start as soon as a slot is free.
+func TestExec_MaxJobs(t *testing.T) {
+	addr := startServer(t, func(s *Server) { s.MaxJobs = 2 })
+	dir := t.TempDir()
+
+	// Each job records when it starts and ends, and takes 700 milliseconds
+	script := "date +%s.%N > " + dir + "/$0.start; sleep 0.7; date +%s.%N > " + dir + "/$0.end"
+
+	var wg sync.WaitGroup
+	for _, name := range []string{"a", "b", "c", "d"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := run(t, addr, "", "sh", "-c", script, name)
+			assert.NoError(t, res.err)
+		}()
+	}
+	wg.Wait()
+
+	readTime := func(name string) float64 {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		assert.NoError(t, err)
+		v, err := strconv.ParseFloat(strings.TrimSpace(string(data)), 64)
+		assert.NoError(t, err)
+		return v
+	}
+
+	// At every start, count the jobs already started and not ended yet
+	for _, a := range []string{"a", "b", "c", "d"} {
+		running := 0
+		for _, b := range []string{"a", "b", "c", "d"} {
+			if readTime(b+".start") <= readTime(a+".start") && readTime(b+".end") > readTime(a+".start") {
+				running++
+			}
+		}
+		assert.LessOrEqual(t, running, 2, "job %s started with %d jobs running", a, running)
+	}
+}
+
+// TestExec_MaxJobsCancelWhileWaiting tests if a call cancelled while it waits
+// for a slot never runs.
+func TestExec_MaxJobsCancelWhileWaiting(t *testing.T) {
+	addr := startServer(t, func(s *Server) { s.MaxJobs = 1 })
+	marker := filepath.Join(t.TempDir(), "ran")
+
+	// Take the only slot
+	go run(t, addr, "", "sleep", "1.5")
+	time.Sleep(300 * time.Millisecond)
+
+	c, err := client.New(addr)
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	_, err = c.Exec(ctx, []string{"touch", marker}, &bytes.Buffer{}, &bytes.Buffer{})
+	assert.Error(t, err)
+
+	// Once the slot is free, the cancelled command must not start
+	time.Sleep(1800 * time.Millisecond)
+	_, err = os.Stat(marker)
+	assert.Error(t, err, "a cancelled command ran")
+}
+
+// TestExec_NoMaxJobs tests if every command runs at once without a limit.
+func TestExec_NoMaxJobs(t *testing.T) {
+	addr := startServer(t, func(s *Server) { s.MaxJobs = 0 })
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			run(t, addr, "", "sleep", "0.5")
+		}()
+	}
+	wg.Wait()
+
+	assert.Less(t, time.Since(start), 1500*time.Millisecond)
 }

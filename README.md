@@ -21,7 +21,7 @@ make test
 ## Worker
 
 ```sh
-rabbit worker [-u 127.0.0.1:9001] [--token SECRET] [--max-runtime 5m]
+rabbit worker [-u 127.0.0.1:9001] [--token SECRET] [--max-runtime 5m] [--max-jobs 10]
 ```
 
 | Flag            | Default          | Description                                             |
@@ -29,9 +29,33 @@ rabbit worker [-u 127.0.0.1:9001] [--token SECRET] [--max-runtime 5m]
 | `-u, --url`     | `127.0.0.1:9001` | Address to listen on                                    |
 | `--token`       | `$RABBIT_TOKEN`  | Shared secret runners must send                         |
 | `--max-runtime` | `5m`             | Kill commands running longer than this (`0` = no limit) |
+| `--max-jobs`    | `10`             | How many commands run at the same time (`0` = no limit) |
 
 Commands are killed, together with their child processes, when they exceed
 `--max-runtime`, when the runner disconnects, or when the worker stops.
+
+### Concurrency
+
+A worker runs several commands at the same time: every call is served on its
+own goroutine and starts its own process, so a long command never blocks the
+others. `--max-jobs` is the number of commands that can run at once (default
+`10`).
+
+- When all the slots are busy, a new call **waits** in a queue and starts as soon
+  as a command ends. Nothing is refused and nothing is run twice.
+- Waiting calls are not ordered by anything but arrival, and they use no CPU.
+  Running commands share the CPU as the operating system schedules them.
+- `--max-runtime` starts when a command gets its slot, not while it waits.
+- A call that is cancelled while it waits (the runner disconnects or presses
+  Ctrl-C) never runs.
+- While a call waits, the runner receives nothing. Its `--timeout` (the silence
+  allowed between two messages) also counts that time, so with long queues raise
+  it, or use `--timeout 0`.
+- `--max-jobs 0` removes the limit: every command starts at once, which can
+  exhaust the CPU or memory of the worker when many arrive together.
+- The limit is per worker. With `parallel = N` in a job file the runs are spread
+  on the workers at random, so a worker can get more than its share and queue
+  the rest.
 
 ## Run a single command
 
