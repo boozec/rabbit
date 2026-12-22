@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -71,7 +72,7 @@ stdout = "`+dir+`/all.log"
 stderr = "`+dir+`/all.log"
 `)
 
-	assert.NoError(t, runJobs(cfg, "", "", 5))
+	assert.NoError(t, runJobs(context.Background(), cfg, "", "", 5))
 
 	for _, n := range []string{"1", "2", "3"} {
 		assert.Equal(t, "run\n", readFile(filepath.Join(dir, "sub", "out-"+n+".log")))
@@ -101,10 +102,10 @@ stdout = "` + path + `"
 `
 	}
 
-	assert.NoError(t, runJobs(loadConfig(t, body("true")), "", "", 5))
+	assert.NoError(t, runJobs(context.Background(), loadConfig(t, body("true")), "", "", 5))
 	assert.Equal(t, "old\nnew\n", readFile(path))
 
-	assert.NoError(t, runJobs(loadConfig(t, body("false")), "", "", 5))
+	assert.NoError(t, runJobs(context.Background(), loadConfig(t, body("false")), "", "", 5))
 	assert.Equal(t, "new\n", readFile(path))
 }
 
@@ -131,12 +132,12 @@ stdout = "` + dir + `/second-` + continueOnError + `.log"
 
 	var exitErr *ExitError
 
-	err := runJobs(loadConfig(t, body("false")), "", "", 5)
+	err := runJobs(context.Background(), loadConfig(t, body("false")), "", "", 5)
 	assert.ErrorAs(t, err, &exitErr)
 	assert.Equal(t, 7, exitErr.Code)
 	assert.Empty(t, readFile(filepath.Join(dir, "second-false.log")))
 
-	err = runJobs(loadConfig(t, body("true")), "", "", 5)
+	err = runJobs(context.Background(), loadConfig(t, body("true")), "", "", 5)
 	assert.ErrorAs(t, err, &exitErr)
 	assert.Equal(t, 7, exitErr.Code)
 	assert.Equal(t, "second\n", readFile(filepath.Join(dir, "second-true.log")))
@@ -154,6 +155,6 @@ name = "a"
 command = "true"
 `)
 
-	assert.Error(t, runJobs(cfg, "unknown", "", 5))
-	assert.NoError(t, runJobs(cfg, "a", "", 5))
+	assert.Error(t, runJobs(context.Background(), cfg, "unknown", "", 5))
+	assert.NoError(t, runJobs(context.Background(), cfg, "a", "", 5))
 }

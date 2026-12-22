@@ -1,10 +1,6 @@
 package server
 
 import (
-	"context"
-	"fmt"
-	"net"
-	"sync"
 	"testing"
 	"time"
 
@@ -24,13 +20,13 @@ func waitForServer(t *testing.T, s *Server) string {
 	return ""
 }
 
-// TestNewServer tests if a new server initializes its connections map.
+// TestNewServer tests if a new server has a logger and a default max runtime.
 func TestNewServer(t *testing.T) {
 	server := NewServer("127.0.0.1:0")
 
-	server.Lock()
-	defer server.Unlock()
-	assert.NotNil(t, server.connections)
+	assert.NotNil(t, server.Logger)
+	assert.Equal(t, 5*time.Minute, server.MaxRuntime)
+	assert.Empty(t, server.Addr())
 }
 
 // TestServerStartAndStop tests if the server stops when asked to.
@@ -44,7 +40,7 @@ func TestServerStartAndStop(t *testing.T) {
 	}()
 
 	waitForServer(t, server)
-	server.Stop()
+	assert.NoError(t, server.Stop())
 
 	select {
 	case err := <-errChan:
@@ -54,83 +50,15 @@ func TestServerStartAndStop(t *testing.T) {
 	}
 }
 
-// TestServerHandleConnection tests if the handshake and serve functions are
-// called for a new connection.
-func TestServerHandleConnection(t *testing.T) {
-	server := NewServer("127.0.0.1:0")
-	server.Logger = zaptest.NewLogger(t)
+// TestServerStart_AddressInUse tests if starting on a used address fails.
+func TestServerStart_AddressInUse(t *testing.T) {
+	first := NewServer("127.0.0.1:0")
+	first.Logger = zaptest.NewLogger(t)
+	go first.Start()
+	defer first.Stop()
+	addr := waitForServer(t, first)
 
-	handshakeDone := make(chan struct{})
-	server.HandshakeFn = func(conn net.Conn) error {
-		close(handshakeDone)
-		return nil
-	}
-
-	msgReceived := make(chan []byte, 1)
-	server.ServeFn = func(ctx context.Context, conn net.Conn) error {
-		buf := make([]byte, 64)
-		n, err := conn.Read(buf)
-		if n > 0 {
-			msgReceived <- buf[:n]
-		}
-		return err
-	}
-
-	go server.Start()
-	addr := waitForServer(t, server)
-
-	clientConn, err := net.Dial("tcp", addr)
-	assert.NoError(t, err)
-	defer clientConn.Close()
-
-	<-handshakeDone
-
-	clientConn.Write([]byte("hello\n"))
-
-	select {
-	case msg := <-msgReceived:
-		assert.Equal(t, "hello\n", string(msg))
-	case <-time.After(time.Second):
-		t.Error("timeout waiting for message")
-	}
-
-	server.Stop()
-}
-
-// TestServerMultipleConnections tests if every connection is removed once the
-// clients close it.
-func TestServerMultipleConnections(t *testing.T) {
-	server := NewServer("127.0.0.1:0")
-	server.Logger = zaptest.NewLogger(t)
-
-	go server.Start()
-	addr := waitForServer(t, server)
-
-	numClients := 10
-	var wg sync.WaitGroup
-	wg.Add(numClients)
-
-	for i := 0; i < numClients; i++ {
-		go func(id int) {
-			defer wg.Done()
-			conn, err := net.Dial("tcp", addr)
-			if err != nil {
-				return
-			}
-			fmt.Fprintf(conn, "data %d\n", id)
-			time.Sleep(20 * time.Millisecond)
-			conn.Close()
-		}(i)
-	}
-
-	wg.Wait()
-
-	// Let the server's `removeConnection` defer catch up
-	time.Sleep(50 * time.Millisecond)
-
-	server.Stop()
-
-	server.Lock()
-	defer server.Unlock()
-	assert.Empty(t, server.connections)
+	second := NewServer(addr)
+	second.Logger = zaptest.NewLogger(t)
+	assert.Error(t, second.Start())
 }

@@ -1,17 +1,19 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
-	"net"
 	"os"
 	"time"
 
+	"github.com/boozec/rabbit/internal/cmdline"
 	"github.com/boozec/rabbit/internal/config"
-	"github.com/boozec/rabbit/internal/protocol"
+	"github.com/boozec/rabbit/pkg/client"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -48,14 +50,14 @@ var runCmd = &cobra.Command{
 		if len(workers) == 0 {
 			return errors.New("you must define which workers to use first")
 		}
-		argv, err := protocol.SplitCommand(command)
+		argv, err := cmdline.Split(command)
 		if err != nil {
 			return err
 		}
 		if len(argv) == 0 {
 			return errors.New("empty command")
 		}
-		_, err = runProcess(workers, argv, token, timeout, os.Stdout, os.Stderr)
+		_, err = runProcess(cmd.Context(), workers, argv, token, timeout, os.Stdout, os.Stderr)
 		return err
 	},
 }
@@ -80,91 +82,62 @@ func runFile(cmd *cobra.Command) error {
 	if cfg.Timeout != nil && !cmd.Flags().Changed("timeout") {
 		to = *cfg.Timeout
 	}
-	return runJobs(cfg, onlyJob, tok, to)
+	return runJobs(cmd.Context(), cfg, onlyJob, tok, to)
 }
 
-// Dial the workers in random order and return the first that answers
-func connect(addrs []string, timeout uint16) (net.Conn, string, error) {
+// Dial the workers in random order and return a client connected to the first
+// that answers
+func connect(ctx context.Context, addrs []string, token string, timeout uint16) (*client.Client, error) {
 	var errs []error
 	for _, i := range rand.Perm(len(addrs)) {
-		d := net.Dialer{}
-		if timeout > 0 {
-			d.Timeout = time.Duration(timeout) * time.Second
+		c, err := client.New(addrs[i], client.WithToken(token), client.WithIdleTimeout(time.Duration(timeout)*time.Second))
+		if err != nil {
+			errs = append(errs, err)
+			continue
 		}
-		conn, err := d.Dial("tcp", addrs[i])
-		if err == nil {
-			return conn, addrs[i], nil
+
+		if err := c.Connect(ctx); err != nil {
+			c.Close()
+			errs = append(errs, err)
+			continue
 		}
-		errs = append(errs, fmt.Errorf("worker '%s': %w", addrs[i], err))
+		return c, nil
 	}
-	return nil, "", errors.Join(errs...)
+	return nil, errors.Join(errs...)
 }
 
 // Run a command on one of the workers and return the one used
-func runProcess(addrs, argv []string, token string, timeout uint16, out, errOut io.Writer) (string, error) {
-	conn, addr, err := connect(addrs, timeout)
+func runProcess(ctx context.Context, addrs, argv []string, token string, timeout uint16, out, errOut io.Writer) (string, error) {
+	c, err := connect(ctx, addrs, token, timeout)
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
-	return addr, execOn(conn, argv, token, timeout, out, errOut)
+	defer c.Close()
+
+	return c.Addr(), execOn(ctx, c, argv, out, errOut)
 }
 
-func execOn(conn net.Conn, argv []string, token string, timeout uint16, out, errOut io.Writer) error {
-	if timeout > 0 {
-		conn.SetWriteDeadline(time.Now().Add(time.Duration(timeout) * time.Second))
+// Run a command on a connected worker. A non-zero exit code of the command is
+// returned as an `ExitError`.
+func execOn(ctx context.Context, c *client.Client, argv []string, out, errOut io.Writer) error {
+	code, err := c.Exec(ctx, argv, out, errOut)
+	if err != nil && ctx.Err() != nil {
+		return errors.New("interrupted")
 	}
-	if err := protocol.WriteRequest(conn, protocol.Request{Args: argv, Token: token}); err != nil {
-		return fmt.Errorf("failed to send command to '%s': %w", conn.RemoteAddr(), err)
+	if errors.Is(err, client.ErrIdleTimeout) {
+		return fmt.Errorf("%w (use --timeout to wait longer)", err)
 	}
-	return streamOutput(conn, timeout, out, errOut)
-}
-
-// Copy the worker frames to `out` and `errOut` until the last one. The timeout
-// is the silence between two frames, not the duration of the whole run.
-func streamOutput(conn net.Conn, timeout uint16, out, errOut io.Writer) error {
-	for {
-		if timeout > 0 {
-			if err := conn.SetReadDeadline(time.Now().Add(time.Duration(timeout) * time.Second)); err != nil {
-				return err
-			}
-		}
-
-		typ, payload, err := protocol.ReadFrame(conn)
-		if err != nil {
-			var ne net.Error
-			switch {
-			case errors.As(err, &ne) && ne.Timeout():
-				return fmt.Errorf("no data from worker for %ds (use --timeout to wait longer)", timeout)
-			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-				return errors.New("worker closed the connection before the command finished")
-			}
-			return fmt.Errorf("failed to read message: %w", err)
-		}
-
-		switch typ {
-		case protocol.FrameStdout:
-			_, err = out.Write(payload)
-		case protocol.FrameStderr:
-			_, err = errOut.Write(payload)
-		case protocol.FrameExit:
-			code, cerr := protocol.ExitCode(payload)
-			if cerr != nil {
-				return cerr
-			}
-			if code != 0 {
-				return &ExitError{Code: int(code)}
-			}
-			return nil
-		case protocol.FrameError:
-			return fmt.Errorf("worker error: %s", payload)
-		default:
-			return fmt.Errorf("unknown frame type %d from worker", typ)
-		}
-		if err != nil {
-			return err
-		}
+	if st, ok := status.FromError(err); ok && err != nil {
+		return fmt.Errorf("worker error: %s", st.Message())
 	}
+	if err != nil {
+		return err
+	}
+
+	if code != 0 {
+		return &ExitError{Code: code}
+	}
+	return nil
 }
 
 func init() {

@@ -3,8 +3,8 @@
 Run processes on remote workers and stream their output back to the runner.
 
 ```
-rabbit run  ──TCP──▶  rabbit worker
-  (runner)   ◀─frames─  (executes the command)
+rabbit run  ──── gRPC ────▶  rabbit worker
+  (runner)   ◀── streamed output ──  (executes the command)
 ```
 
 - The **worker** listens on a TCP port and executes the commands it receives.
@@ -137,109 +137,115 @@ continue_on_error = true
 
 A commented copy is in [`rabbit.example.toml`](rabbit.example.toml).
 
-## Protocol
+## gRPC API
 
-Rabbit uses a small binary protocol over plain TCP. **One connection runs one
-command**: the runner sends a request, the worker streams the result back and
-closes the connection.
+Workers serve a gRPC service defined in
+[`proto/rabbit/v1/rabbit.proto`](proto/rabbit/v1/rabbit.proto), on the same
+address as `--url`:
 
-```
-runner                                   worker
-  │── request (args, token) ───────────▶│
-  │                                      │  check token, start the process
-  │◀────────── stdout / stderr frames ───│  (as the process produces output)
-  │◀────────── ... ──────────────────────│
-  │◀────────── exit frame (or error) ────│
-  │                                      │  close connection
-```
+```proto
+service Worker {
+  rpc Exec(ExecRequest) returns (stream ExecResponse);
+}
 
-### Request
+message ExecRequest {
+  repeated string args = 1;      // program and arguments, no shell
+}
 
-```
-+----------------+---------------------------+
-| length (4 B)   | JSON body (length bytes)  |
-| big-endian     |                           |
-+----------------+---------------------------+
-```
-
-The body is `{"args": ["prog", "arg1", ...], "token": "..."}`.
-
-- `args[0]` is the program, executed directly (no shell, so no `~`, `$VAR`,
-  globbing, pipes or `&&`); the rest are its arguments, passed as-is.
-- `token` is omitted when the runner has none.
-- The body is at most 1 MiB, and the worker waits at most 10 seconds for it.
-- The runner sends the request in a single write and nothing afterwards.
-
-### Response
-
-The response is a stream of frames:
-
-```
-+----------+----------------+---------------------------+
-| type (1) | length (4 B)   | payload (length bytes)    |
-|          | big-endian     |                           |
-+----------+----------------+---------------------------+
+message ExecResponse {
+  oneof event {
+    bytes stdout = 1;            // a chunk of stdout
+    bytes stderr = 2;            // a chunk of stderr
+    int32 exit_code = 3;         // last message
+  }
+}
 ```
 
-| Type | Name   | Payload                      | Meaning                                  |
-|------|--------|------------------------------|------------------------------------------|
-| `1`  | stdout | raw bytes                    | A chunk of the command's stdout          |
-| `2`  | stderr | raw bytes                    | A chunk of the command's stderr          |
-| `3`  | exit   | int32 exit code, big-endian  | The command ran and finished: **last frame** |
-| `4`  | error  | UTF-8 message                | The command could not run or was stopped: **last frame** |
+One `Exec` call runs one command. The worker streams stdout and stderr as they
+are produced, and ends the stream with a single `exit_code` message.
 
-- Frames are at most 64 KiB; the worker sends output in chunks of up to 32 KiB,
-  as soon as it is produced, so nothing is buffered until the end.
-- stdout and stderr are separate pipes: their frames can arrive in any relative
-  order, but the order inside each stream is preserved.
-- Every response ends with exactly one `exit` or one `error` frame. If the
-  connection closes without one, the runner reports that the worker closed the
-  connection before the command finished.
+- `args[0]` is executed directly (no shell, so no `~`, `$VAR`, globbing, pipes
+  or `&&`); the rest are its arguments, passed as-is.
+- stdout and stderr are separate pipes: their messages can arrive in any
+  relative order, but the order inside each stream is preserved.
 - The exit code is the command's own. A command killed by a signal reports
-  `128 + signal` (for example `137` for SIGKILL). A non-zero code is *not* an
-  `error` frame: stdout and stderr are still delivered first.
-- `error` frames are for failures outside the command: `unauthorized` (wrong or
-  missing token), `empty command`, the program could not be started (for example
-  executable not found), or `command timed out after <max-runtime>`.
+  `128 + signal` (for example `137` for SIGKILL). A non-zero code is not an
+  error: stdout and stderr are still delivered first.
+- Failures outside the command are gRPC status codes:
 
-### Example
+| Code                  | Meaning                                              |
+|-----------------------|------------------------------------------------------|
+| `UNAUTHENTICATED`     | Wrong or missing token                               |
+| `INVALID_ARGUMENT`    | Empty command                                        |
+| `FAILED_PRECONDITION` | The program could not be started (e.g. not found)    |
+| `DEADLINE_EXCEEDED`   | The command ran longer than the worker `--max-runtime` |
+| `CANCELLED`           | The caller went away, or the worker is shutting down |
 
-`rabbit run -c 'echo hi'` on the wire (hex):
+- **Token:** if the worker has one, the call must carry it in the
+  `x-rabbit-token` metadata key. It is compared in constant time.
+- **Cancellation:** when the caller cancels the call or disconnects, the worker
+  kills the command and its child processes. The same happens when the worker
+  stops. `--max-runtime` bounds the whole execution, so it also bounds a runner
+  that stays connected but stops reading.
+
+Any gRPC client can call it, for example with `grpcurl`:
 
 ```
-runner → worker   00 00 00 16  7b 22 61 72 67 73 22 3a 5b 22 65 63 68 6f 22 2c 22 68 69 22 5d 7d
-                  └ 22 bytes ┘  {"args":["echo","hi"]}
-
-worker → runner   01 00 00 00 03  68 69 0a          stdout "hi\n"
-                  03 00 00 00 04  00 00 00 00       exit 0
+$ grpcurl -plaintext -proto proto/rabbit/v1/rabbit.proto \
+    -H 'x-rabbit-token: SECRET' -d '{"args": ["echo", "hi"]}' \
+    127.0.0.1:9001 rabbit.v1.Worker/Exec
 ```
 
-### Timeouts and cancellation
+To regenerate the Go code after changing the `.proto` file, run `make proto`
+(needs `protoc`, `protoc-gen-go` and `protoc-gen-go-grpc`).
 
-- **Runner:** `--timeout` (or `timeout` in the job file) is the maximum
-  *silence* between two frames, and also bounds connecting and sending the
-  request. A long command that keeps producing output never hits it, but a
-  quiet one does: raise it, or use `0` to wait forever.
-- **Worker:** `--max-runtime` bounds the whole execution. When it expires, the
-  process group is killed and an `error` frame is sent.
-- **Disconnects:** the runner sends nothing after the request, so if the worker
-  reads anything or sees EOF, the runner has gone away. The worker then kills
-  the command and its child processes. The same happens if the runner stops
-  reading output for 30 seconds, or when the worker shuts down.
+## Use a worker from Go
 
-### Authentication
+The [`pkg/client`](pkg/client) package wraps the API:
 
-If the worker has a token, the request must carry the same value (compared in
-constant time); otherwise the worker answers with an `error` frame
-`unauthorized` and does not run anything. The token is sent in plaintext (see
-Security below).
+```go
+import (
+	"context"
+	"os"
+	"time"
+
+	"github.com/boozec/rabbit/pkg/client"
+)
+
+c, err := client.New("10.0.0.1:9001",
+	client.WithToken(os.Getenv("RABBIT_TOKEN")),
+	client.WithIdleTimeout(30*time.Second), // optional
+)
+if err != nil {
+	return err
+}
+defer c.Close()
+
+code, err := c.Exec(ctx, []string{"ls", "-l", "/tmp"}, os.Stdout, os.Stderr)
+if err != nil {
+	return err // the worker or the connection failed
+}
+// code is the exit code of the command, 0 means success
+```
+
+- `Exec` writes stdout and stderr to the given writers as they arrive, and
+  returns the exit code. A non-zero code is not an error.
+- Cancelling `ctx` kills the command on the worker.
+- Errors from the worker are gRPC status errors: use `status.Code(err)`.
+- `client.ErrUnavailable` means the worker could not be reached, so the command
+  was **not** started and you can safely try another worker (`c.Connect(ctx)`
+  checks it without running anything).
+- `client.ErrIdleTimeout` means the worker was silent for longer than
+  `WithIdleTimeout`, including while connecting. The command may have started,
+  and it is cancelled.
 
 ## Security
 
 - A worker runs **any command** it receives, as the user running the worker.
   It binds to `127.0.0.1` by default, and warns if you listen on another
   address without `--token`.
-- The token is sent in plaintext: on untrusted networks, use an SSH tunnel or
-  a VPN. Rabbit has no TLS and no command allowlist.
+- The connection is plaintext gRPC and the token travels in a metadata header:
+  on untrusted networks, use an SSH tunnel or a VPN. Rabbit has no TLS and no
+  command allowlist.
 - Prefer `token = "env:VAR"` over a literal token in the file; Rabbit warns if
   a file with a literal token is readable by others.

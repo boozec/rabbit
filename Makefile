@@ -17,6 +17,14 @@ build:
 test:
 	$(GOTEST) -v -race ./...
 
+# Regenerate the Go code from the protobuf definition
+# Needs protoc, protoc-gen-go and protoc-gen-go-grpc
+proto:
+	protoc -I proto/rabbit/v1 \
+		--go_out=pkg/rabbitpb --go_opt=paths=source_relative \
+		--go-grpc_out=pkg/rabbitpb --go-grpc_opt=paths=source_relative \
+		rabbit.proto
+
 # Clean build artifacts
 clean:
 	$(GOCLEAN)
@@ -31,5 +39,5 @@ run:
 .DEFAULT_GOAL := build
 
 # Phony targets
-.PHONY: build test clean run
+.PHONY: build proto test clean run
 

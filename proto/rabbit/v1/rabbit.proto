@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package rabbit.v1;
+
+option go_package = "github.com/boozec/rabbit/pkg/rabbitpb;rabbitpb";
+
+// A worker executes commands and streams their output back.
+//
+// If the worker has a token, every call must carry it in the `x-rabbit-token`
+// metadata key. Failures are returned as gRPC status codes:
+//
+//   - UNAUTHENTICATED: wrong or missing token
+//   - INVALID_ARGUMENT: empty command
+//   - FAILED_PRECONDITION: the program could not be started
+//   - DEADLINE_EXCEEDED: the command ran longer than the worker allows
+//   - CANCELLED: the caller went away, or the worker is shutting down
+service Worker {
+  // Run a command. The stream carries its stdout and stderr as they are
+  // produced and ends with a single `exit_code` message. A non-zero exit code
+  // is not an error. If the caller cancels the call, the command and its child
+  // processes are killed.
+  rpc Exec(ExecRequest) returns (stream ExecResponse);
+}
+
+message ExecRequest {
+  // Program and arguments. The program is executed directly, without a shell.
+  repeated string args = 1;
+}
+
+message ExecResponse {
+  oneof event {
+    // A chunk of the command's stdout
+    bytes stdout = 1;
+    // A chunk of the command's stderr
+    bytes stderr = 2;
+    // The command finished: always the last message. A command killed by a
+    // signal reports 128 + signal.
+    int32 exit_code = 3;
+  }
+}

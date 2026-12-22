@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
-	"github.com/boozec/rabbit/internal/protocol"
+	"github.com/boozec/rabbit/internal/cmdline"
 )
 
 // `Config` is the content of a TOML job file
@@ -42,7 +42,7 @@ func (j Job) Argv() ([]string, error) {
 	if j.Args != nil {
 		return append([]string{j.Command}, j.Args...), nil
 	}
-	return protocol.SplitCommand(j.Command)
+	return cmdline.Split(j.Command)
 }
 
 // Load a TOML job file, refusing unknown keys and invalid jobs

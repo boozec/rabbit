@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -99,7 +100,7 @@ func sanitize(s string) string {
 	return strings.NewReplacer(":", "_", "/", "_", "\\", "_").Replace(s)
 }
 
-func runJobs(cfg *config.Config, only string, token string, timeout uint16) error {
+func runJobs(ctx context.Context, cfg *config.Config, only string, token string, timeout uint16) error {
 	jobs := cfg.Jobs
 	if only != "" {
 		jobs = nil
@@ -129,7 +130,7 @@ func runJobs(cfg *config.Config, only string, token string, timeout uint16) erro
 		if name == "" {
 			name = fmt.Sprintf("#%d", i+1)
 		}
-		errs := runJob(cfg, j, name, sk, token, timeout)
+		errs := runJob(ctx, cfg, j, name, sk, token, timeout)
 		failed := false
 		for _, err := range errs { // in run order, so the reported code is deterministic
 			if err != nil {
@@ -146,7 +147,7 @@ func runJobs(cfg *config.Config, only string, token string, timeout uint16) erro
 
 // Execute the `times` runs of a job, with at most `parallel` at once. Return
 // an error for each run, in run order.
-func runJob(cfg *config.Config, j config.Job, name string, sk *sinks, token string, timeout uint16) []error {
+func runJob(ctx context.Context, cfg *config.Config, j config.Job, name string, sk *sinks, token string, timeout uint16) []error {
 	argv, _ := j.Argv() // validated at load time
 	addrs := cfg.WorkersFor(j)
 
@@ -176,17 +177,18 @@ func runJob(cfg *config.Config, j config.Job, name string, sk *sinks, token stri
 			start := time.Now()
 			var worker string
 			err := func() error {
-				conn, addr, err := connect(addrs, timeout)
+				c, err := connect(ctx, addrs, token, timeout)
 				if err != nil {
 					return err
 				}
-				defer conn.Close()
-				worker = addr
-				out, errOut, err := sk.writers(j, n, addr)
+				defer c.Close()
+
+				worker = c.Addr()
+				out, errOut, err := sk.writers(j, n, worker)
 				if err != nil {
 					return fmt.Errorf("failed to open output: %w", err)
 				}
-				return execOn(conn, argv, token, timeout, out, errOut)
+				return execOn(ctx, c, argv, out, errOut)
 			}()
 
 			errs[n-1] = err
