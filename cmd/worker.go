@@ -26,6 +26,13 @@ var workerCmd = &cobra.Command{
 		s := server.NewServer(url)
 		s.Token = workerToken
 		s.MaxRuntime = maxRuntime
+
+		// Ctrl-C stops the worker, killing the commands still running
+		go func() {
+			<-cmd.Context().Done()
+			s.Stop()
+		}()
+
 		return s.Start()
 	},
 }
