@@ -1,0 +1,19 @@
+# Usage: rabbit run -f rabbit.example.toml [--job backup]
+workers = ["127.0.0.1:9001"]
+token   = "env:RABBIT_TOKEN"   # or a literal (keep the file chmod 600)
+timeout = 10                   # seconds of silence from a worker
+
+[[job]]
+name     = "backup"
+command  = "tar"
+args     = ["czf", "/tmp/b.tgz", "/etc/hostname"]
+times    = 3                   # default 1
+parallel = 2                   # concurrent runs, default 1
+stdout   = "out/backup-{n}.log"  # {n} = run index, {worker} = worker address
+stderr   = "out/backup.err"
+append   = false               # default: truncate on first open
+continue_on_error = false      # default: stop at the first failure
+
+[[job]]
+name    = "hello"
+command = "echo 'hello from rabbit'"   # no args: split like a shell line
